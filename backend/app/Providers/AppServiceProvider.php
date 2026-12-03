@@ -11,50 +11,48 @@ use Illuminate\Http\Request;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Support\Facades\RateLimiter;
 
-
 class AppServiceProvider extends ServiceProvider
 {
-    /**
-     * Register any application services.
-     */
     public function register(): void
     {
-        // Registra o binding 'current.empresa' para resolver a empresa a partir da sessão
         $this->app->bind('current.empresa', function ($app) {
             $tenantId = session('tenant_id');
+
             if ($tenantId) {
                 return Empresa::on('landlord')->find($tenantId);
             }
+
             return null;
         });
     }
 
-    /**
-     * Bootstrap any application services.
-     */
     public function boot(): void
     {
-
-    
-        // AppServiceProvider::boot()
         RateLimiter::for('login', fn(Request $r) => [
-            Limit::perMinute(5)->by(strtolower((string) $r->input('email')) . '|' . $r->ip()),
+            Limit::perMinute(5)->by(
+                strtolower((string) $r->input('email')) . '|' . $r->ip()
+            ),
             Limit::perMinute(30)->by($r->ip()),
         ]);
 
         Empresa::observe(EmpresaObserver::class);
-        // Evita reaplicar tenant em rotas públicas do landlord.
-        // Isso impede que uma sessão antiga "contamine" login/Google/onboarding.
+
+        // Rotas públicas independentes da sessão do tenant.
         if ($this->isPublicLandlordRequest()) {
             return;
         }
 
-        // Se existir tenant na sessão, configura a conexão tenant automaticamente
+        // Configuração automática da ligação tenant.
         if (session()->has('tenant_id')) {
             $tenantId = session('tenant_id');
             $empresa = Empresa::on('landlord')->find($tenantId);
+
             if ($empresa && $empresa->status === 'ativo') {
-                Config::set('database.connections.tenant.database', $empresa->db_name);
+                Config::set(
+                    'database.connections.tenant.database',
+                    $empresa->db_name
+                );
+
                 DB::purge('tenant');
                 DB::reconnect('tenant');
                 Config::set('database.default', 'tenant');
@@ -72,6 +70,7 @@ class AppServiceProvider extends ServiceProvider
         $path = $request->path();
 
         return str_starts_with($path, 'api/landlord/')
+            || str_starts_with($path, 'api/print-agent/')
             || in_array($path, [
                 'login',
                 'register',

@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\Shared\Impressora as SharedImpressora;
 use App\Models\Tenant\Impressora as TenantImpressora;
 use App\Services\ImpressoraTermicaService;
+use App\Services\Printing\PrintPairingService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
@@ -144,4 +145,38 @@ public function definirDefault(string $id): JsonResponse
             'message' => $ok ? 'Impressora OK' : 'Impressora não encontrada ou inativa',
         ]);
     }
+
+
+    /**
+     * Gera um código temporário para emparelhar um agente local.
+     * A empresa vem exclusivamente do contexto tenant resolvido pelo Laravel.
+     */
+    public function gerarCodigoAgente(
+        Request $request,
+        PrintPairingService $pairingService
+    ): JsonResponse {
+        $empresa = app('current.empresa');
+
+        if (!$empresa || $empresa->status !== 'ativo') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Empresa não encontrada ou inactiva.',
+            ], 403);
+        }
+
+        $user = $request->user() ?? auth('tenant')->user()
+            ?? auth('landlord_api')->user();
+
+        $pairing = $pairingService->createCode(
+            (string) $empresa->id,
+            $user ? (string) $user->getAuthIdentifier() : null
+        );
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Código de emparelhamento criado. É válido durante 5 minutos.',
+            'data' => $pairing,
+        ], 201);
+    }
+
 }

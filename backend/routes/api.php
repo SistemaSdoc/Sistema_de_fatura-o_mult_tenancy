@@ -41,6 +41,53 @@ Route::domain($dominioBase)->group(function () use ($uuidPattern) {
        A.1  ROTAS PÚBLICAS (LANDLORD)
        ══════════════════════════════════════════════════════════ */
 
+    /*
+|--------------------------------------------------------------------------
+| API DO AGENTE LOCAL DE IMPRESSÃO
+|--------------------------------------------------------------------------
+| Independente de sessão web, Sanctum e resolução de tenant.
+| A empresa é identificada pela credencial própria do agente.
+*/
+
+    Route::prefix('print-agent')->group(function () {
+        Route::post('/pair', [
+            \App\Http\Controllers\Printing\PrintAgentController::class,
+            'pair',
+        ])->middleware('throttle:5,1');
+
+        Route::middleware('print.agent')->group(function () {
+            Route::post('/heartbeat', [
+                \App\Http\Controllers\Printing\PrintAgentController::class,
+                'heartbeat',
+            ]);
+
+            Route::post('/printers/sync', [
+                \App\Http\Controllers\Printing\PrintAgentController::class,
+                'syncPrinters',
+            ]);
+
+            Route::post('/jobs/claim', [
+                \App\Http\Controllers\Printing\PrintAgentController::class,
+                'claimJob',
+            ]);
+
+            Route::post('/jobs/{job}/start', [
+                \App\Http\Controllers\Printing\PrintAgentController::class,
+                'startJob',
+            ]);
+
+            Route::post('/jobs/{job}/complete', [
+                \App\Http\Controllers\Printing\PrintAgentController::class,
+                'completeJob',
+            ]);
+
+            Route::post('/jobs/{job}/fail', [
+                \App\Http\Controllers\Printing\PrintAgentController::class,
+                'failJob',
+            ]);
+
+        });
+    });
     // ─── Recuperação de senha ──────────────────────────────
     Route::post('/password/email', [PasswordResetController::class, 'sendResetLink'])
         ->middleware('throttle:5,10');
@@ -495,6 +542,8 @@ Route::domain('{tenant}.' . $dominioBase)
 
                 // ─── Impressoras ──────────────────────────────
                 Route::prefix('impressoras')->group(function () {
+                    Route::post('/agentes/pairing-code', [ImpressoraController::class, 'gerarCodigoAgente'])
+                        ->middleware('throttle:5,1');
                     Route::get('/',              [ImpressoraController::class, 'index']);
                     Route::get('/cups',          [ImpressoraController::class, 'cupsDisponiveis']);
                     Route::post('/',             [ImpressoraController::class, 'store']);
