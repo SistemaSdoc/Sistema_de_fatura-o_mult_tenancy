@@ -1,0 +1,15 @@
+# Executáveis compilados
+/faturaja-agent
+/faturaja-agent.exe
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Artefactos de build
+/build/
+/dist/
+
+# Ficheiros temporários
+*.log
+.DS_Store
