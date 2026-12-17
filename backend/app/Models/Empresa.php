@@ -114,10 +114,16 @@ class Empresa extends Model
      */
     public function bancoExiste(): bool
     {
-        $result = DB::connection('landlord')
-            ->select("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?", [$this->db_name]);
-        
-        return !empty($result);
+        if (empty($this->db_name)) {
+            return false;
+        }
+
+        $result = DB::connection('landlord')->selectOne(
+            'CALL faturaja_landlord.sp_tenant_database_exists(?)',
+            [$this->db_name]
+        );
+
+        return (bool) ($result->database_exists ?? false);
     }
 
         public function subscricao(): HasOne

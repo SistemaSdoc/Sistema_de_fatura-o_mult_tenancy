@@ -1,0 +1,234 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"faturaja-agent/internal/api"
+	"faturaja-agent/internal/discovery"
+	"faturaja-agent/internal/worker"
+)
+
+const (
+	agentVersion      = "0.1.0"
+	heartbeatInterval = 30 * time.Second
+	syncInterval      = 5 * time.Minute
+	jobInterval       = 2 * time.Second
+)
+
+func credentialPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join(dir, "faturaja-agent", "credential"), nil
+}
+
+func loadCredential() (string, error) {
+	path, err := credentialPath()
+	if err != nil {
+		return "", err
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(data)), nil
+}
+
+func saveCredential(token string) error {
+	path, err := credentialPath()
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+
+	if err := os.WriteFile(path, []byte(token), 0600); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func pair(client *api.Client, hostname string) (string, error) {
+	code := strings.TrimSpace(os.Getenv("FJ_PAIR_CODE"))
+	if code == "" {
+		return "", fmt.Errorf("FJ_PAIR_CODE não foi definido")
+	}
+
+	result, err := client.Pair(api.PairRequest{
+		Code:         code,
+		Name:         hostname,
+		Hostname:     hostname,
+		Platform:     runtime.GOOS,
+		Architecture: runtime.GOARCH,
+		AgentVersion: agentVersion,
+		Capabilities: []string{"cups", "usb", "network", "escpos"},
+	})
+	if err != nil {
+		return "", err
+	}
+
+	if result.Credential == "" {
+		return "", fmt.Errorf("Laravel não devolveu uma credencial")
+	}
+
+	if err := saveCredential(result.Credential); err != nil {
+		return "", fmt.Errorf("pairing concluído, mas não foi possível guardar credencial: %w", err)
+	}
+
+	return result.Credential, nil
+}
+
+func syncPrinters(client *api.Client) ([]api.ConfiguredPrinter, error) {
+	printers, err := discovery.Discover()
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := client.SyncPrinters(api.MapPrinters(printers))
+	if err != nil {
+		return nil, err
+	}
+
+	fmt.Printf(
+		"Inventário sincronizado: %d impressoras descobertas; %s\n",
+		result.DiscoveredCount,
+		result.SyncedAt,
+	)
+
+	fmt.Printf("Impressoras configuradas no servidor: %d\n", len(result.Configured))
+	for _, printer := range result.Configured {
+		fmt.Printf(
+			"  - %s | Fila: %s | Tipo: %s | Padrão: %t | ID: %s\n",
+			printer.Name,
+			printer.Queue,
+			printer.Type,
+			printer.IsDefault,
+			printer.ID,
+		)
+	}
+
+	return result.Configured, nil
+}
+
+func heartbeat(client *api.Client) error {
+	result, err := client.Heartbeat(agentVersion)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Heartbeat: %s | Agente: %s\n", result.Status, result.AgentID)
+
+	return nil
+}
+
+func main() {
+
+	baseURL := strings.TrimSpace(os.Getenv("FJ_API_URL"))
+	if baseURL == "" {
+		fmt.Fprintln(os.Stderr, "Define FJ_API_URL com o endereço-base do Laravel.")
+		os.Exit(1)
+	}
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "faturaja-agent"
+	}
+
+	token, err := loadCredential()
+
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintln(os.Stderr, "Erro ao ler credencial:", err)
+		os.Exit(1)
+	}
+
+	client := api.NewClient(baseURL, "")
+
+	if token == "" {
+		token, err = pair(client, hostname)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Erro no pairing:", err)
+			os.Exit(1)
+		}
+
+		fmt.Println("Agente emparelhado com sucesso.")
+	}
+
+	client.Token = token
+
+	if err := heartbeat(client); err != nil {
+		fmt.Fprintln(os.Stderr, "Erro no heartbeat inicial:", err)
+		os.Exit(1)
+	}
+
+	configuredPrinters, err := syncPrinters(client)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Erro na sincronização inicial:", err)
+		os.Exit(1)
+	}
+
+	heartbeatTicker := time.NewTicker(heartbeatInterval)
+	syncTicker := time.NewTicker(syncInterval)
+	jobTicker := time.NewTicker(jobInterval)
+	defer heartbeatTicker.Stop()
+	defer syncTicker.Stop()
+	defer jobTicker.Stop()
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
+	fmt.Println("FaturaJá Agent activo.")
+
+	for {
+		select {
+		case <-heartbeatTicker.C:
+			if err := heartbeat(client); err != nil {
+				fmt.Fprintln(os.Stderr, "Falha no heartbeat:", err)
+			}
+
+		case <-syncTicker.C:
+			updatedPrinters, err := syncPrinters(client)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "Falha na sincronização:", err)
+			} else {
+				configuredPrinters = updatedPrinters
+			}
+
+		case <-jobTicker.C:
+			_, err := worker.ProcessOne(
+				client,
+				configuredPrinters,
+				func() ([]api.ConfiguredPrinter, error) {
+					updatedPrinters, syncErr := syncPrinters(client)
+					if syncErr == nil {
+						configuredPrinters = updatedPrinters
+					}
+					return updatedPrinters, syncErr
+				},
+			)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "Falha no processamento do trabalho:", err)
+			}
+
+		case <-signals:
+			fmt.Println("A encerrar FaturaJá Agent.")
+			return
+		}
+	}
+}

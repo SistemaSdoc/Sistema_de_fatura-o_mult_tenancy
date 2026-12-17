@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SERVICE=faturaja-agent
+DIR=/opt/faturaja-agent
+UNIT=/etc/systemd/system/faturaja-agent.service
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Executa com sudo."
+  exit 1
+fi
+
+if [[ $# -gt 0 && "$1" != "--remove-config" ]]; then
+  echo "Uso: sudo bash uninstall.sh [--remove-config]"
+  exit 1
+fi
+
+REMOVE_CONFIG=0
+[[ "${1:-}" == "--remove-config" ]] && REMOVE_CONFIG=1
+
+USER_NAME=""
+if [[ -f "$UNIT" ]]; then
+  USER_NAME="$(sed -n 's/^User=//p' "$UNIT" | head -n1)"
+fi
+
+systemctl disable --now "$SERVICE.service" 2>/dev/null || true
+rm -f "$UNIT"
+systemctl daemon-reload
+systemctl reset-failed "$SERVICE.service" 2>/dev/null || true
+rm -rf "$DIR"
+
+if [[ "$REMOVE_CONFIG" == 1 && -n "$USER_NAME" ]]; then
+  HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+  if [[ -n "$HOME_DIR" ]]; then
+    rm -rf -- "$HOME_DIR/.config/faturaja-agent"
+  fi
+else
+  echo "Credenciais e inventário preservados."
+fi
+
+echo "Desinstalação concluída."

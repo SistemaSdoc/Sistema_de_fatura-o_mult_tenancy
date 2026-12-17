@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+
+BACKUP_ROOT="/var/backups/faturaja-agent"
+BIN="/usr/local/libexec/faturaja-agent"
+PLIST="/Library/LaunchDaemons/com.facturaja.agent.plist"
+LABEL="system/com.facturaja.agent"
+
+if [[ $EUID -ne 0 ]]; then
+    echo "O instalador deve ser executado como root."
+    exit 1
+fi
+
+/usr/bin/install -d -o root -g wheel -m 0700 "$BACKUP_ROOT"
+
+if [[ -e "$BIN" || -e "$PLIST" ]]; then
+    BACKUP="$BACKUP_ROOT/$(/bin/date +%Y%m%d-%H%M%S)-$$"
+    /usr/bin/install -d -o root -g wheel -m 0700 "$BACKUP"
+
+    if [[ -f "$BIN" ]]; then
+        /bin/cp -p "$BIN" "$BACKUP/faturaja-agent.previous"
+    fi
+
+    if [[ -f "$PLIST" ]]; then
+        /bin/cp -p "$PLIST" "$BACKUP/com.facturaja.agent.previous.plist"
+    fi
+
+    echo "Backup da instalação anterior: $BACKUP"
+fi
+
+/bin/launchctl bootout "$LABEL" 2>/dev/null || true
+exit 0

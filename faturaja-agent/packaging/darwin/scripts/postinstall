@@ -1,0 +1,35 @@
+#!/bin/bash
+set -euo pipefail
+
+BIN="/usr/local/libexec/faturaja-agent"
+PLIST="/Library/LaunchDaemons/com.facturaja.agent.plist"
+CONFIG_DIR="/Library/Application Support/FaturaJa/Agent"
+LABEL="system/com.facturaja.agent"
+
+if [[ $EUID -ne 0 ]]; then
+    echo "O instalador deve ser executado como root."
+    exit 1
+fi
+
+if [[ ! -x "$BIN" || ! -f "$PLIST" ]]; then
+    echo "Instalação incompleta: binário ou serviço em falta."
+    exit 1
+fi
+
+/usr/sbin/chown root:wheel "$BIN" "$PLIST"
+/bin/chmod 0755 "$BIN"
+/bin/chmod 0644 "$PLIST"
+
+/usr/bin/install -d -o root -g wheel -m 0700 "$CONFIG_DIR"
+
+if [[ -s "$CONFIG_DIR/credential" ]]; then
+    /bin/launchctl enable "$LABEL"
+    /bin/launchctl bootstrap system "$PLIST"
+    /bin/launchctl kickstart -k "$LABEL"
+    echo "Agente instalado e serviço iniciado."
+else
+    echo "Agente instalado. Ainda sem credencial."
+    echo "Emparelha primeiro e depois executa start-agent.sh."
+fi
+
+exit 0

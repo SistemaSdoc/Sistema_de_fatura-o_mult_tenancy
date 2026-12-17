@@ -264,6 +264,8 @@ BUILDING;
         // ============================================================
         // DECIDIR PLANO ANTES DE CRIAR EMPRESA
         // ============================================================
+        $skipExperimentalAnterior = SubscricaoService::$skipExperimental;
+
         $plano = null;
         $temPlano = !empty($validated['plano_id']);
 
@@ -275,7 +277,6 @@ BUILDING;
                     'message' => 'Plano selecionado não existe.',
                 ], 422);
             }
-            SubscricaoService::$skipExperimental = true;
             $this->logPretty('PLANO', "Plano selecionado: {$plano->nome} (valor: {$plano->valor_mensal} Kz)", 'info');
         } else {
             $this->logPretty('PLANO', 'Sem plano — Experimental será aplicado automaticamente', 'info');
@@ -287,18 +288,33 @@ BUILDING;
         $empresa = null;
         $admin = null;
         $databaseCriada = false;
+        $landlordCommitConfirmado = false;
+        $sharedCommitConfirmado = ($request->modo === 'singular');
         $logoMoved = false;
         $logoOriginalPath = null;
         $logoNovoPath = null;
 
-        // Geração do nome da base de dados
+        // Geração segura do nome da base de dados
         $dbNameBase = 'empresa_' . Str::slug($request->nome, '_');
-        $dbName     = $dbNameBase;
-        $counter    = 1;
-        while (!empty(DB::connection('landlord')->select(
-            "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?",
-            [$dbName]
-        ))) {
+        $dbName = $dbNameBase;
+        $counter = 1;
+
+        while (true) {
+            $databaseResult = DB::connection('landlord')->selectOne(
+                'CALL faturaja_landlord.sp_tenant_database_exists(?)',
+                [$dbName]
+            );
+
+            $databaseExiste = (bool) ($databaseResult->database_exists ?? false);
+
+            $nomeAssociado = Empresa::on('landlord')
+                ->where('db_name', $dbName)
+                ->exists();
+
+            if (!$databaseExiste && !$nomeAssociado) {
+                break;
+            }
+
             $dbName = $dbNameBase . '_' . $counter;
             $counter++;
         }
@@ -308,6 +324,9 @@ BUILDING;
             // ABRIR TRANSAÇÃO NO LANDLORD
             // ============================================================
             DB::connection('landlord')->beginTransaction();
+
+            // Configurar a flag antes do Observer de Empresa::create().
+            SubscricaoService::$skipExperimental = $temPlano;
 
             // Criar empresa
             $empresa = Empresa::on('landlord')->create([
@@ -336,15 +355,25 @@ BUILDING;
 
             $this->logPretty('2/6', "Empresa inserida (ID: {$empresa->id})", 'success');
 
-            // Resetar flag
-            SubscricaoService::$skipExperimental = false;
-
             // ============================================================
             // MODO SINGULAR: BANCO DEDICADO + MIGRATIONS TENANT
             // ============================================================
             if ($request->modo === 'singular') {
+                // O CREATE DATABASE provoca implicit commit no MySQL.
+                // Confirmar a empresa antes de executar o DDL.
+                DB::connection('landlord')->commit();
+                $this->logPretty(
+                    'COMMIT',
+                    'Registo inicial da empresa confirmado antes do provisionamento tenant',
+                    'success'
+                );
+
+                // Restaurar o estado anterior após executar o Observer.
+                SubscricaoService::$skipExperimental = $skipExperimentalAnterior;
+
                 DB::connection('landlord')->statement(
-                    "CREATE DATABASE `{$empresa->db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                    'CALL faturaja_landlord.sp_create_tenant_database(?)',
+                    [$empresa->db_name]
                 );
                 $databaseCriada = true;
                 $this->logPretty('3/6', "Base de dados criada: {$empresa->db_name}", 'success');

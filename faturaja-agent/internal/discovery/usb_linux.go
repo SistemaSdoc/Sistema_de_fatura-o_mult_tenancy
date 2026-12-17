@@ -23,7 +23,9 @@ type usbDevice struct {
 func discoverUSBDevices(root string) ([]usbDevice, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, fmt.Errorf("não foi possível consultar dispositivos USB: %w", err)
+		return nil, retryableError(
+			fmt.Errorf("não foi possível consultar dispositivos USB: %w", err),
+		)
 	}
 
 	var devices []usbDevice
@@ -47,7 +49,9 @@ func discoverUSBDevices(root string) ([]usbDevice, error) {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return nil, err
+			return nil, retryableError(
+				fmt.Errorf("não foi possível ler idVendor de %s: %w", entry.Name(), err),
+			)
 		}
 
 		if vendorID == "" {
@@ -59,7 +63,9 @@ func discoverUSBDevices(root string) ([]usbDevice, error) {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return nil, err
+			return nil, retryableError(
+				fmt.Errorf("não foi possível ler idProduct de %s: %w", entry.Name(), err),
+			)
 		}
 
 		device := usbDevice{

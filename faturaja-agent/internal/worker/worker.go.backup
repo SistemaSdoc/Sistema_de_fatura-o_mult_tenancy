@@ -1,0 +1,136 @@
+package worker
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"time"
+
+	"faturaja-agent/internal/api"
+	"faturaja-agent/internal/printing"
+)
+
+type RefreshPrinters func() ([]api.ConfiguredPrinter, error)
+
+func failJob(client *api.Client, job *api.PrintJob, certainty, code, message string) {
+	if job == nil || job.ID == "" || job.LeaseToken == "" {
+		return
+	}
+
+	if err := client.FailJob(job.ID, job.LeaseToken, certainty, code, message); err != nil {
+		fmt.Printf("Falha ao comunicar erro do trabalho %s: %v\n", job.ID, err)
+	}
+}
+
+func findPrinter(printers []api.ConfiguredPrinter, printerID string) *api.ConfiguredPrinter {
+	for i := range printers {
+		if printers[i].ID == printerID {
+			return &printers[i]
+		}
+	}
+
+	return nil
+}
+
+func ProcessOne(
+	client *api.Client,
+	printers []api.ConfiguredPrinter,
+	refresh RefreshPrinters,
+) (bool, error) {
+	job, err := client.ClaimJob()
+	if err != nil {
+		return false, err
+	}
+
+	if job == nil {
+		return false, nil
+	}
+
+	fmt.Printf("Trabalho recebido: %s | Documento: %s/%s\n",
+		job.ID, job.DocumentType, job.DocumentID)
+
+	if job.ID == "" || job.LeaseToken == "" {
+		return true, fmt.Errorf("trabalho recebido sem ID ou lease token")
+	}
+
+	configured := findPrinter(printers, job.PrinterID)
+
+	// A configuração local pode estar desactualizada.
+	// Actualizamos antes de rejeitar o trabalho.
+	if configured == nil && refresh != nil {
+		fmt.Printf("Impressora %s não encontrada localmente. A actualizar configuração...\n",
+			job.PrinterID)
+
+		updatedPrinters, refreshErr := refresh()
+		if refreshErr != nil {
+			failJob(client, job, "not_printed", "PRINTER_SYNC_FAILED",
+				"Não foi possível actualizar a configuração das impressoras: "+refreshErr.Error())
+			return true, fmt.Errorf("falha ao actualizar impressoras: %w", refreshErr)
+		}
+
+		printers = updatedPrinters
+		configured = findPrinter(printers, job.PrinterID)
+	}
+
+	if configured == nil {
+		failJob(client, job, "not_printed", "PRINTER_NOT_CONFIGURED",
+			"Impressora do trabalho não está configurada neste agente após sincronização")
+		return true, fmt.Errorf("impressora %s não configurada após sincronização", job.PrinterID)
+	}
+
+	if strings.ToLower(configured.Type) != "cups" {
+		failJob(client, job, "not_printed", "UNSUPPORTED_TRANSPORT",
+			"Este agente ainda só suporta impressoras CUPS")
+		return true, fmt.Errorf("transporte não suportado: %s", configured.Type)
+	}
+
+	payload, err := base64.StdEncoding.Strict().DecodeString(job.PayloadBase64)
+	if err != nil {
+		failJob(client, job, "not_printed", "INVALID_PAYLOAD", "Payload Base64 inválido")
+		return true, fmt.Errorf("payload inválido: %w", err)
+	}
+
+	if len(payload) == 0 {
+		failJob(client, job, "not_printed", "EMPTY_PAYLOAD", "Payload ESC/POS vazio")
+		return true, fmt.Errorf("payload ESC/POS vazio")
+	}
+
+	if err := client.StartJob(job.ID, job.LeaseToken); err != nil {
+		failJob(client, job, "unknown", "START_UNCERTAIN", err.Error())
+		return true, fmt.Errorf("resultado do início do trabalho incerto: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+	defer cancel()
+
+	result, err := printing.SubmitRaw(ctx, configured.Queue, payload)
+	if err != nil {
+		certainty := "not_printed"
+		if result.Started {
+			certainty = "unknown"
+		}
+
+		failJob(client, job, certainty, "CUPS_SUBMISSION_FAILED", err.Error())
+		return true, err
+	}
+
+	if err := printing.WaitForCompletion(ctx, configured.Queue, result.RequestID); err != nil {
+		failJob(client, job, "unknown", "CUPS_COMPLETION_UNCONFIRMED", err.Error())
+		return true, err
+	}
+
+	metadata := map[string]any{
+		"transport":   "cups",
+		"queue":       configured.Queue,
+		"cups_job_id": result.RequestID,
+		"cups_status": "completed",
+	}
+
+	if err := client.CompleteJob(job.ID, job.LeaseToken, metadata); err != nil {
+		return true, fmt.Errorf("CUPS concluiu, mas Laravel não confirmou o trabalho: %w", err)
+	}
+
+	fmt.Printf("Trabalho concluído: %s | CUPS: %s\n", job.ID, result.RequestID)
+	return true, nil
+}

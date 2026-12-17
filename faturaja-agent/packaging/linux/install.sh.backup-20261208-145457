@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SERVICE=faturaja-agent
+DIR=/opt/faturaja-agent
+UNIT=/etc/systemd/system/faturaja-agent.service
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Executa com sudo."
+  exit 1
+fi
+
+BIN="${1:-}"
+if [[ ! -f "$BIN" ]]; then
+  echo "Uso: sudo bash install.sh /caminho/do/binario"
+  exit 1
+fi
+BIN="$(readlink -f "$BIN")"
+
+USER_NAME="${SUDO_USER:-}"
+if [[ -z "$USER_NAME" || "$USER_NAME" == root ]]; then
+  echo "Não foi possível identificar SUDO_USER."
+  exit 1
+fi
+
+id "$USER_NAME" >/dev/null
+GROUP_NAME="$(id -gn "$USER_NAME")"
+HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+
+[[ -d "$HOME_DIR" ]] || {
+  echo "HOME inválido."
+  exit 1
+}
+
+command -v systemctl >/dev/null
+command -v lpstat >/dev/null
+getent group lp >/dev/null
+
+if systemctl list-unit-files "$SERVICE.service" --no-legend 2>/dev/null |
+   grep -q "$SERVICE.service"; then
+  if [[ "${FJ_ALLOW_REPLACE:-0}" != 1 ]]; then
+    echo "Já existe um serviço. Instalação interrompida por segurança."
+    echo "A substituição exige revisão e autorização explícita."
+    exit 1
+  fi
+fi
+
+TEMPLATE="$(dirname "$0")/faturaja-agent.service"
+[[ -f "$TEMPLATE" ]] || {
+  echo "Template systemd não encontrado."
+  exit 1
+}
+
+TMP="$(mktemp)"
+BACKUP="/var/backups/faturaja-agent"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+trap 'rm -f "$TMP"' EXIT
+
+sed \
+  -e "s|@FJ_USER@|$USER_NAME|g" \
+  -e "s|@FJ_GROUP@|$GROUP_NAME|g" \
+  -e "s|@FJ_HOME@|$HOME_DIR|g" \
+  "$TEMPLATE" > "$TMP"
+
+install -d -o root -g root -m 0755 "$DIR"
+install -d -o root -g root -m 0750 "$BACKUP"
+
+if [[ -f "$DIR/faturaja-agent" ]]; then
+  cp -a "$DIR/faturaja-agent" "$BACKUP/faturaja-agent-$STAMP"
+fi
+
+if [[ -f "$UNIT" ]]; then
+  cp -a "$UNIT" "$BACKUP/faturaja-agent-$STAMP.service"
+fi
+
+install -o root -g root -m 0755 "$BIN" "$DIR/faturaja-agent.new"
+mv -f "$DIR/faturaja-agent.new" "$DIR/faturaja-agent"
+install -o root -g root -m 0644 "$TMP" "$UNIT"
+
+systemctl daemon-reload
+systemctl enable "$SERVICE.service"
+systemctl restart "$SERVICE.service"
+
+sleep 2
+
+if ! systemctl is-active --quiet "$SERVICE.service"; then
+  echo "Falha ao iniciar. Verifica os logs:"
+  journalctl -u "$SERVICE" -n 80 --no-pager
+  exit 1
+fi
+
+echo "Instalação concluída."
+echo "Utilizador: $USER_NAME"
+echo "Binário: $DIR/faturaja-agent"
+echo "Credenciais preservadas em: $HOME_DIR/.config/faturaja-agent"

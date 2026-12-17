@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +18,36 @@ type Client struct {
 	HTTP    *http.Client
 }
 
+type APIError struct {
+	StatusCode int
+	Retryable  bool
+	Message    string
+	Cause      error
+}
+
+func (e *APIError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %v", e.Message, e.Cause)
+	}
+	return e.Message
+}
+
+func (e *APIError) Unwrap() error {
+	return e.Cause
+}
+
+func IsRetryable(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Retryable
+}
+
+func IsAuthError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) &&
+		(apiErr.StatusCode == http.StatusUnauthorized ||
+			apiErr.StatusCode == http.StatusForbidden)
+}
+
 func NewClient(baseURL, token string) *Client {
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
@@ -26,7 +58,22 @@ func NewClient(baseURL, token string) *Client {
 	}
 }
 
+// Mantém compatibilidade com os módulos existentes.
 func (c *Client) doJSON(method, path string, body any, result any) error {
+	return c.doJSONContext(context.Background(), method, path, body, result)
+}
+
+// doJSONContext permite cancelar pedidos HTTP durante o encerramento do agente.
+func (c *Client) doJSONContext(
+	ctx context.Context,
+	method, path string,
+	body any,
+	result any,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	var reader io.Reader
 
 	if body != nil {
@@ -37,7 +84,8 @@ func (c *Client) doJSON(method, path string, body any, result any) error {
 		reader = bytes.NewReader(data)
 	}
 
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		ctx,
 		method,
 		c.BaseURL+path,
 		reader,
@@ -53,23 +101,53 @@ func (c *Client) doJSON(method, path string, body any, result any) error {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 
-	resp, err := c.HTTP.Do(req)
+	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("erro de comunicação com Laravel: %w", err)
+		// Cancelamento solicitado pelo agente não é uma falha recuperável.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		return &APIError{
+			Retryable: true,
+			Message:   "erro de comunicação com Laravel",
+			Cause:     err,
+		}
 	}
 	defer resp.Body.Close()
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("erro ao ler resposta: %w", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		return &APIError{
+			Retryable: true,
+			Message:   "erro ao ler resposta de Laravel",
+			Cause:     err,
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf(
-			"Laravel respondeu HTTP %d: %s",
-			resp.StatusCode,
-			string(responseBody),
-		)
+		retryable := resp.StatusCode == http.StatusRequestTimeout ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= 500
+
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Retryable:  retryable,
+			Message: fmt.Sprintf(
+				"Laravel respondeu HTTP %d: %s",
+				resp.StatusCode,
+				string(responseBody),
+			),
+		}
 	}
 
 	if result != nil && len(responseBody) > 0 {

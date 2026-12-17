@@ -12,7 +12,7 @@ func MapPrinters(discovered []discovery.Printer) []Printer {
 			Type:      p.ConnectionType,
 			URI:       p.URI,
 			Status:    p.DeviceReachability,
-			IsDefault: false,
+			IsDefault: p.IsDefault,
 		})
 	}
 

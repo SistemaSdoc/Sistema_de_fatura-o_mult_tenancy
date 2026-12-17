@@ -18,6 +18,7 @@ type Printer struct {
 	StatusMessage      string `json:"status_message,omitempty"`
 	DeviceReachability string `json:"device_reachability"`
 	PhysicalDeviceID   string `json:"physical_device_id"`
+	IsDefault          bool   `json:"is_default"`
 }
 
 func connectionType(uri string) string {

@@ -1,0 +1,568 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"faturaja-agent/internal/api"
+	"faturaja-agent/internal/discovery"
+	"faturaja-agent/internal/worker"
+)
+
+const (
+	agentVersion      = "0.1.0"
+	heartbeatInterval = 30 * time.Second
+	syncInterval      = 5 * time.Minute
+	jobInterval       = 2 * time.Second
+	maxRetryDelay     = 30 * time.Second
+)
+
+func isRetryable(err error) bool {
+	return api.IsRetryable(err) || discovery.IsRetryable(err)
+}
+
+func retryDelay(failures int) time.Duration {
+	delay := 2 * time.Second
+
+	for i := 1; i < failures && delay < maxRetryDelay; i++ {
+		delay *= 2
+	}
+
+	if delay > maxRetryDelay {
+		return maxRetryDelay
+	}
+
+	return delay
+}
+
+func waitContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+type authGate struct {
+	mu      sync.RWMutex
+	blocked bool
+}
+
+func (g *authGate) Block() {
+	g.mu.Lock()
+	g.blocked = true
+	g.mu.Unlock()
+}
+
+func (g *authGate) Unblock() {
+	g.mu.Lock()
+	g.blocked = false
+	g.mu.Unlock()
+}
+
+func (g *authGate) Blocked() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.blocked
+}
+
+type printerStore struct {
+	mu       sync.RWMutex
+	printers []api.ConfiguredPrinter
+}
+
+func (s *printerStore) Get() []api.ConfiguredPrinter {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	result := make([]api.ConfiguredPrinter, len(s.printers))
+	copy(result, s.printers)
+
+	return result
+}
+
+func (s *printerStore) Set(printers []api.ConfiguredPrinter) {
+	result := make([]api.ConfiguredPrinter, len(printers))
+	copy(result, printers)
+
+	s.mu.Lock()
+	s.printers = result
+	s.mu.Unlock()
+}
+
+func printerConfigPath() (string, error) {
+	path, err := credentialPath()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(path), "printers.json"), nil
+}
+
+func savePrinters(printers []api.ConfiguredPrinter) error {
+	path, err := printerConfigPath()
+	if err != nil {
+		return err
+	}
+
+	data, err := json.MarshalIndent(printers, "", "  ")
+	if err != nil {
+		return fmt.Errorf("serialização do inventário: %w", err)
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("criação da pasta de configuração: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".printers-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	return nil
+}
+
+func loadPrinters() ([]api.ConfiguredPrinter, error) {
+	path, err := printerConfigPath()
+	if err != nil {
+		return nil, err
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	var printers []api.ConfiguredPrinter
+	if err := json.Unmarshal(data, &printers); err != nil {
+		return nil, fmt.Errorf("inventário local inválido: %w", err)
+	}
+	return printers, nil
+}
+
+type syncManager struct {
+	client *api.Client
+	store  *printerStore
+	mu     sync.Mutex
+}
+
+func credentialPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join(dir, "faturaja-agent", "credential"), nil
+}
+
+func loadCredential() (string, error) {
+	path, err := credentialPath()
+	if err != nil {
+		return "", err
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(data)), nil
+}
+
+func saveCredential(token string) error {
+	path, err := credentialPath()
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+
+	if err := os.WriteFile(path, []byte(token), 0600); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func pair(client *api.Client, hostname string) (string, error) {
+	code := strings.TrimSpace(os.Getenv("FJ_PAIR_CODE"))
+	if code == "" {
+		return "", fmt.Errorf("FJ_PAIR_CODE não foi definido")
+	}
+
+	result, err := client.Pair(api.PairRequest{
+		Code:         code,
+		Name:         hostname,
+		Hostname:     hostname,
+		Platform:     runtime.GOOS,
+		Architecture: runtime.GOARCH,
+		AgentVersion: agentVersion,
+		Capabilities: []string{"cups", "usb", "network", "escpos"},
+	})
+	if err != nil {
+		return "", err
+	}
+
+	if result.Credential == "" {
+		return "", fmt.Errorf("Laravel não devolveu uma credencial")
+	}
+
+	if err := saveCredential(result.Credential); err != nil {
+		return "", fmt.Errorf("pairing concluído, mas não foi possível guardar credencial: %w", err)
+	}
+
+	return result.Credential, nil
+}
+
+func pairWithRetry(ctx context.Context, client *api.Client, hostname string) (string, error) {
+	if strings.TrimSpace(os.Getenv("FJ_PAIR_CODE")) == "" {
+		return "", fmt.Errorf("sem credencial e sem FJ_PAIR_CODE; configure o código de emparelhamento")
+	}
+
+	failures := 0
+
+	for {
+		token, err := pair(client, hostname)
+		if err == nil {
+			return token, nil
+		}
+
+		if !api.IsRetryable(err) {
+			return "", err
+		}
+
+		failures++
+		delay := retryDelay(failures)
+
+		fmt.Fprintf(
+			os.Stderr,
+			"Pairing temporariamente indisponível: %v. Nova tentativa em %s.\n",
+			err,
+			delay,
+		)
+
+		if !waitContext(ctx, delay) {
+			return "", ctx.Err()
+		}
+	}
+}
+
+func syncPrinters(client *api.Client) ([]api.ConfiguredPrinter, error) {
+	printers, err := discovery.Discover()
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := client.SyncPrinters(api.MapPrinters(printers))
+	if err != nil {
+		return nil, err
+	}
+
+	fmt.Printf(
+		"Inventário sincronizado: %d impressoras descobertas; %s\n",
+		result.DiscoveredCount,
+		result.SyncedAt,
+	)
+
+	fmt.Printf("Impressoras configuradas no servidor: %d\n", len(result.Configured))
+
+	for _, printer := range result.Configured {
+		fmt.Printf(
+			"  - %s | Fila: %s | Tipo: %s | Padrão: %t | ID: %s\n",
+			printer.Name,
+			printer.Queue,
+			printer.Type,
+			printer.IsDefault,
+			printer.ID,
+		)
+	}
+
+	return result.Configured, nil
+}
+
+func heartbeat(client *api.Client) error {
+	result, err := client.Heartbeat(agentVersion)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Heartbeat: %s | Agente: %s\n", result.Status, result.AgentID)
+
+	return nil
+}
+
+func (m *syncManager) Refresh() ([]api.ConfiguredPrinter, error) {
+	// Evita duas sincronizações simultâneas.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	printers, err := syncPrinters(m.client)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := savePrinters(printers); err != nil {
+		return nil, fmt.Errorf("não foi possível persistir o inventário; configuração anterior preservada: %w", err)
+	}
+
+	m.store.Set(printers)
+	return printers, nil
+}
+
+func heartbeatLoop(ctx context.Context, client *api.Client, gate *authGate, wg *sync.WaitGroup) {
+	defer wg.Done()
+
+	failures := 0
+	delay := time.Duration(0)
+
+	for {
+		if delay > 0 && !waitContext(ctx, delay) {
+			return
+		}
+
+		err := heartbeat(client)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Falha no heartbeat:", err)
+
+			if api.IsAuthError(err) {
+				gate.Block()
+				fmt.Fprintln(os.Stderr, "Autenticação rejeitada. Sincronização e novos trabalhos suspensos.")
+			}
+
+			if api.IsRetryable(err) {
+				failures++
+				delay = retryDelay(failures)
+			} else {
+				failures = 0
+				delay = heartbeatInterval
+			}
+		} else {
+			if gate.Blocked() {
+				fmt.Println("Autenticação restabelecida. A retomar os serviços.")
+			}
+			gate.Unblock()
+			failures = 0
+			delay = heartbeatInterval
+		}
+	}
+}
+
+func syncLoop(ctx context.Context, manager *syncManager, gate *authGate, wg *sync.WaitGroup) {
+	defer wg.Done()
+
+	failures := 0
+	delay := time.Duration(0)
+
+	for {
+		if delay > 0 && !waitContext(ctx, delay) {
+			return
+		}
+
+		if gate.Blocked() {
+			delay = heartbeatInterval
+			continue
+		}
+
+		_, err := manager.Refresh()
+		if err != nil {
+			if api.IsAuthError(err) {
+				gate.Block()
+			}
+			fmt.Fprintln(os.Stderr, "Falha na sincronização:", err)
+
+			if isRetryable(err) {
+				failures++
+				delay = retryDelay(failures)
+			} else {
+				failures = 0
+				delay = syncInterval
+			}
+		} else {
+			failures = 0
+			delay = syncInterval
+		}
+	}
+}
+
+func workerLoop(
+	ctx context.Context,
+	client *api.Client,
+	store *printerStore,
+	manager *syncManager,
+	gate *authGate,
+	wg *sync.WaitGroup,
+) {
+	defer wg.Done()
+
+	failures := 0
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		if gate.Blocked() {
+			if !waitContext(ctx, heartbeatInterval) {
+				return
+			}
+			continue
+		}
+
+		_, err := worker.ProcessOne(
+			client,
+			store.Get(),
+			manager.Refresh,
+		)
+
+		delay := jobInterval
+
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Falha no processamento do trabalho:", err)
+
+			if api.IsAuthError(err) {
+				gate.Block()
+				fmt.Fprintln(os.Stderr, "Autenticação rejeitada. Novos claims suspensos.")
+			}
+
+			if isRetryable(err) {
+				failures++
+				delay = retryDelay(failures)
+			} else {
+				failures = 0
+			}
+		} else {
+			failures = 0
+		}
+
+		if !waitContext(ctx, delay) {
+			return
+		}
+	}
+}
+
+func main() {
+	baseURL := strings.TrimSpace(os.Getenv("FJ_API_URL"))
+	if baseURL == "" {
+		fmt.Fprintln(os.Stderr, "Define FJ_API_URL com o endereço-base do Laravel.")
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "faturaja-agent"
+	}
+
+	token, err := loadCredential()
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintln(os.Stderr, "Erro ao ler credencial:", err)
+		os.Exit(1)
+	}
+
+	client := api.NewClient(baseURL, "")
+
+	if token == "" {
+		fmt.Println("Sem credencial local. A iniciar emparelhamento...")
+
+		token, err = pairWithRetry(ctx, client, hostname)
+		if err != nil {
+			if ctx.Err() != nil {
+				fmt.Println("Emparelhamento interrompido pelo encerramento.")
+				return
+			}
+
+			fmt.Fprintln(os.Stderr, "Erro no pairing:", err)
+			os.Exit(1)
+		}
+
+		fmt.Println("Agente emparelhado com sucesso.")
+	}
+
+	client.Token = token
+
+	store := &printerStore{}
+
+	cachedPrinters, cacheErr := loadPrinters()
+	if cacheErr != nil && !os.IsNotExist(cacheErr) {
+		fmt.Fprintln(os.Stderr, "Aviso: inventário local não pôde ser carregado:", cacheErr)
+	} else if cacheErr == nil {
+		store.Set(cachedPrinters)
+		fmt.Printf("Inventário local recuperado: %d impressoras configuradas.\\n", len(cachedPrinters))
+	}
+
+	manager := &syncManager{
+		client: client,
+		store:  store,
+	}
+	gate := &authGate{}
+
+	fmt.Println("FaturaJá Agent iniciado. A recuperar ligação e serviços.")
+
+	diagnosticOnly := strings.TrimSpace(os.Getenv("FJ_DIAGNOSTIC_ONLY")) == "1"
+	if diagnosticOnly {
+		fmt.Println("Modo diagnóstico activo: heartbeat e sincronização sem reclamar trabalhos nem imprimir.")
+	}
+
+	var wg sync.WaitGroup
+	workers := 2
+	if !diagnosticOnly {
+		workers++
+	}
+	wg.Add(workers)
+
+	go heartbeatLoop(ctx, client, gate, &wg)
+	go syncLoop(ctx, manager, gate, &wg)
+	if !diagnosticOnly {
+		go workerLoop(ctx, client, store, manager, gate, &wg)
+	}
+
+	<-ctx.Done()
+
+	fmt.Println("A encerrar FaturaJá Agent. A aguardar conclusão do trabalho em curso...")
+	wg.Wait()
+
+	fmt.Println("FaturaJá Agent encerrado.")
+}

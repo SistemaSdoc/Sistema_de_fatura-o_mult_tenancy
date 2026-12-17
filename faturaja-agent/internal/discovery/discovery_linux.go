@@ -4,6 +4,7 @@ package discovery
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,7 +24,14 @@ func runCUPS(args ...string) ([]byte, error) {
 
 	output, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("lpstat %v: %w", args, err)
+		wrapped := fmt.Errorf("lpstat %v: %w", args, err)
+
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return nil, retryableError(wrapped)
+		}
+
+		return nil, wrapped
 	}
 
 	return output, nil

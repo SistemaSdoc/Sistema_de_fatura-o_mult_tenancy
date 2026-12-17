@@ -1,0 +1,60 @@
+# FaturaJá Print Agent — macOS v0.2.0
+
+Instalador universal para macOS Intel (x86_64) e Apple Silicon (arm64).
+
+## Instalação
+
+1. Abre o pacote FaturaJa-Agent-0.2.0-universal.pkg.
+2. Conclui o assistente de instalação.
+3. Emparelha o agente:
+
+    sudo /usr/local/libexec/faturaja-agent pair
+
+4. Introduz o código de emparelhamento.
+5. Inicia o serviço:
+
+    sudo /bin/bash /usr/local/share/faturaja-agent/start-agent.sh
+
+## Verificar o serviço
+
+    sudo launchctl print system/com.facturaja.agent
+
+## Consultar os logs
+
+    tail -f /var/log/faturaja-agent.log
+    tail -f /var/log/faturaja-agent-error.log
+
+## Desinstalar
+
+Preservar credenciais e configuração:
+
+    sudo /bin/bash /usr/local/share/faturaja-agent/uninstall.sh --yes
+
+Remover também credenciais e configuração:
+
+    sudo /bin/bash /usr/local/share/faturaja-agent/uninstall.sh --yes --remove-config
+
+## Localização dos ficheiros
+
+- Binário: /usr/local/libexec/faturaja-agent
+- Serviço: /Library/LaunchDaemons/com.facturaja.agent.plist
+- Configuração: /Library/Application Support/FaturaJa/Agent
+- Scripts auxiliares: /usr/local/share/faturaja-agent
+- Backups: /var/backups/faturaja-agent
+- Logs: /var/log/faturaja-agent.log e /var/log/faturaja-agent-error.log
+
+## Actualização e recuperação
+
+A instalação cria backups do binário e do LaunchDaemon anteriores.
+A configuração e as credenciais são preservadas.
+
+O instalador não executa rollback automático se o pós-instalador falhar.
+Nesse caso, a recuperação a partir do backup é manual.
+
+## Estado dos testes
+
+- Compilação Intel e Apple Silicon: validada em Linux.
+- Sintaxe Bash: validada em Linux.
+- Pacote PKG: ainda por construir num Mac.
+- Instalação e serviço launchd: por testar num Mac.
+- Impressão física em macOS: por validar.
