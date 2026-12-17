@@ -11,12 +11,19 @@ type HeartbeatResponse struct {
 }
 
 type Printer struct {
-	Name      string `json:"name"`
-	Queue     string `json:"queue"`
-	Type      string `json:"type"`
-	URI       string `json:"uri,omitempty"`
-	Status    string `json:"status"`
-	IsDefault bool   `json:"is_default"`
+	Name               string `json:"name"`
+	Queue              string `json:"queue"`
+	Type               string `json:"type"`
+	URI                string `json:"uri,omitempty"`
+	Status             string `json:"status"`
+	IsDefault          bool   `json:"is_default"`
+	Source             string `json:"source"`
+	QueueStatus        string `json:"queue_status"`
+	Enabled            bool   `json:"enabled"`
+	Accepting          bool   `json:"accepting"`
+	StatusMessage      string `json:"status_message,omitempty"`
+	DeviceReachability string `json:"device_reachability"`
+	PhysicalDeviceID   string `json:"physical_device_id"`
 }
 
 type SyncPrintersRequest struct {
